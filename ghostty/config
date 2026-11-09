@@ -4,7 +4,7 @@ font-family = "JetBrainsMono Nerd Font"
 font-size = 11
 macos-option-as-alt = left
 
-background-opacity = 0.85
+background-opacity = 1
 background-blur = true
 background-opacity-cells = true
 
