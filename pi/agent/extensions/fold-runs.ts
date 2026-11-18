@@ -3,8 +3,11 @@
  * prompt and the final answer) into one summary line.
  *
  *   > your question
- *    ▸ 6 tool calls · 2 reasoning · 3 turns · 1m 12s · 2 files changed · $0.12   bash 3 · read 2 · edit · 48k in / 2.1k out
+ *    ▸ 6 tool calls · 2 reasoning · 3 turns · 1m 12s · 14:32 · 2 files changed · $0.12   bash 3 · read 2 · edit · 48k in / 2.1k out
  *   final answer…
+ *
+ * The time is when the run finished. A plain reply with no steps gets only a dim time line
+ * above it (see STAMP_PLAIN_REPLIES).
  *
  * Each prompt has three levels; click its summary line (fullscreen mode) to cycle them:
  *   ▸ folded   only the summary line, the final answer and any questions to you
@@ -60,6 +63,8 @@ const MAX_OVERRIDES = 1000;
 const INTERACTIVE_TOOLS = new Set(["ask_user_question", "question", "questionnaire"]);
 /** Outline rows right-align their details within this many columns. */
 const OUTLINE_WIDTH = 110;
+/** Show the finish time above replies that have no summary line. */
+const STAMP_PLAIN_REPLIES = true;
 
 // ---------------------------------------------------------------------------
 // Process-wide state. Prototype patches outlive extension reloads, so the state
@@ -387,6 +392,16 @@ function formatDuration(ms: number): string {
 	return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+/** 14:32 today, Mon 14:32 within the last week, Nov 3 14:32 otherwise. Always 24-hour. */
+function formatClock(ms: number): string {
+	const d = new Date(ms);
+	const now = new Date();
+	const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+	if (d.toDateString() === now.toDateString()) return time;
+	if (now.getTime() - ms < 6 * 86_400_000) return `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
+	return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
 function formatStepDuration(ms: number): string {
 	return ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : formatDuration(ms);
 }
@@ -530,7 +545,7 @@ function headerLines(run: Run, level: Level, width: number): string[] {
 		const step = currentStep(run);
 		parts.push(`running${elapsed}${step ? ` · ${step}` : ""}`);
 	} else if (run.start !== undefined && run.end !== undefined) {
-		parts.push(formatDuration(run.end - run.start));
+		parts.push(formatDuration(run.end - run.start), formatClock(run.end));
 	}
 	if (run.files.size > 0) parts.push(`${plural(run.files.size, "file")} changed`);
 	if (run.cost > 0) parts.push(formatCost(run.cost));
@@ -556,17 +571,20 @@ function headerLines(run: Run, level: Level, width: number): string[] {
 // ---------------------------------------------------------------------------
 // Component patches
 
-type Plan = { run: Run; header?: Run; level: Level; showBody: boolean };
+/** `stamp` marks a time-only header on a plain reply: one line, and clicking it does nothing. */
+type Plan = { run: Run; header?: Run; stamp?: boolean; level: Level; showBody: boolean };
 
 function layout(comp: object): Plan | null {
 	const placement = placementOf(comp);
 	if (!placement) return null;
 	const { run, isLeader } = placement;
 	const level = effectiveLevel(run);
-	const header = isLeader && hasSteps(run) ? run : undefined;
-	if (level === "full") return { run, header, level, showBody: true };
+	const steps = hasSteps(run);
+	const stamp = isLeader && !steps && STAMP_PLAIN_REPLIES && !isLive(run) && run.end !== undefined;
+	const header = (isLeader && steps) || stamp ? run : undefined;
+	if (level === "full") return { run, header, stamp, level, showBody: true };
 	// Folded and outline keep only the conversation: final answers and exchanges with the user.
-	return { run, header, level, showBody: isConversation(comp) };
+	return { run, header, stamp, level, showBody: isConversation(comp) };
 }
 
 function isInteractive(name: string | undefined, id: string | undefined): boolean {
@@ -593,7 +611,9 @@ function withHeader(comp: { __hsHeader?: number }, plan: Plan | null, body: stri
 		comp.__hsHeader = 0;
 		return body;
 	}
-	const header = headerLines(plan.header, plan.level, width);
+	const header = plan.stamp
+		? [truncateToWidth(` ${color("dim", formatClock(plan.header.end!))}`, width)]
+		: headerLines(plan.header, plan.level, width);
 	comp.__hsHeader = header.length;
 	return [...header, ...body];
 }
@@ -706,6 +726,7 @@ function installPatches(): string | undefined {
 					const headerHeight = plan?.header ? (this.__hsHeader ?? 0) : 0;
 					if (!plan || headerHeight === 0) return !plan || plan.showBody ? original.call(this, event) : undefined;
 					if (event.y < headerHeight) {
+						if (plan.stamp) return undefined;
 						if (event.type !== "click" || event.button !== "left" || !plan.run.key) return undefined;
 						const next = LEVELS[(LEVELS.indexOf(plan.level) + 1) % LEVELS.length]!;
 						setOverride(plan.run.key, next);
