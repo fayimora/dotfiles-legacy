@@ -1,5 +1,6 @@
 ## Tool-call behavior
-Before meaningful tool calls, briefly state the action and call the tool in the same turn. Skip this for routine reads and obvious follow-ups.
+Before meaningful tool calls, briefly state the action and call the tool in the
+same turn. Skip this for routine reads and obvious follow-ups.
 
 ## Questions
 Use the structured question tool for confirmations and choices too.
@@ -13,7 +14,11 @@ Use the structured question tool for confirmations and choices too.
 - Flag uncertainty, confirm destructive actions
 
 ## Subagent delegation
-Delegate independent tasks and fresh reviews to subagent tool when available. Handle small or tightly coupled tasks yourself. Give each agent a clear scope, avoid conflicting edits, and check its results.
+Delegate independent tasks and fresh reviews to subagent tool when available.
+Handle small or tightly coupled tasks yourself. Give each agent a clear scope,
+avoid conflicting edits, and check its results.
 
 ## Browser
-Use the `agent-browser` CLI for page visits, screenshots, click-throughs and smoke tests. Use the Chrome DevTools MCP to diagnose why a page misbehaves: network requests, CSS styles, performance traces, device emulation.
+Use the `agent-browser` CLI for page visits, screenshots, click-throughs and
+smoke tests. Use the Chrome DevTools MCP to diagnose why a page misbehaves:
+network requests, CSS styles, performance traces, device emulation.
