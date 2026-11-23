@@ -539,9 +539,9 @@ test("a failed fire record keeps the schedule and the tick reports the error", a
 	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("disk full"), "error");
 	expect(r.status()).toContain("Next");
 
-	// A failing report is ignored.
+	// A failing report is ignored. A new error text, so the tick reports it.
 	r.pi.appendEntry.mockImplementationOnce(() => {
-		throw new Error("disk full");
+		throw new Error("disk still full");
 	});
 	r.ui.notify.mockImplementationOnce(() => {
 		throw new Error("stale ctx");
@@ -663,4 +663,123 @@ test("malformed or unknown entries are ignored on rebuild", async () => {
 	// Chain is still 2: three more allowed, then the limit.
 	for (let i = 0; i < 3; i++) await r.tool({ prompt: `step ${i}`, delay: "5m" });
 	await expect(r.tool({ prompt: "over", delay: "5m" })).rejects.toThrow(/in a row/);
+});
+
+// Verification round
+
+test("two /later commands started together ask once before the second replaces the first", async () => {
+	for (const replace of [false, true]) {
+		const r = runtime();
+		await r.start();
+		r.ui.confirm.mockResolvedValueOnce(replace);
+		const first = r.later("2h First");
+		const second = r.later("2h Second");
+		await Promise.all([first, second]);
+		expect(r.ui.confirm).toHaveBeenCalledTimes(1);
+		expect(r.ui.confirm).toHaveBeenCalledWith("Replace the scheduled prompt?", expect.stringContaining("First"));
+		expect(r.status()).toContain(replace ? "Second" : "First");
+		expect(r.entries().filter((e) => e.kind === "schedule")).toHaveLength(replace ? 2 : 1);
+	}
+});
+
+test("a /later replace answer followed by a branch switch leaves nothing scheduled on the new branch", async () => {
+	// The switch arrives during the dialog, or straight after the answer.
+	for (const switchAfterAnswer of [false, true]) {
+		const branch: Entry[] = [];
+		const r = runtime(branch);
+		await r.start();
+		const switchBranch = () => {
+			branch.splice(0);
+			r.emit("session_tree", {});
+		};
+		r.ui.editor.mockImplementationOnce(async () => {
+			await r.tool({ prompt: "Agent check", delay: "20m" });
+			return "Mine";
+		});
+		// Not an async function: its extra promise would delay the answer past the switch.
+		r.ui.confirm.mockImplementationOnce(() => {
+			if (!switchAfterAnswer) switchBranch();
+			const answer = Promise.resolve(true);
+			// Runs right after the handler step that receives the answer, before any later step.
+			if (switchAfterAnswer) answer.then(() => queueMicrotask(switchBranch));
+			return answer;
+		});
+		await r.later("1h");
+		await flush();
+		expect(r.ui.confirm).toHaveBeenCalledTimes(1);
+		expect(r.entries()).toEqual([]);
+		expect(r.status()).toBeUndefined();
+	}
+});
+
+test("a branch switch does not release an overdue schedule whose drop failed", async () => {
+	const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+	r.ui.confirm.mockResolvedValueOnce(false);
+	r.pi.appendEntry.mockImplementationOnce(() => {
+		throw new Error("disk full");
+	});
+	await r.start();
+	await flush();
+	await r.emit("session_tree", {}); // The branch still holds the schedule.
+	expect(r.status()).toContain("Late prompt");
+	tick();
+	await r.emit("agent_settled", { aborted: false });
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
+
+test("a failing notice after dropping an overdue schedule does not reject", async () => {
+	const rejections: unknown[] = [];
+	const onRejection = (reason: unknown) => rejections.push(reason);
+	process.on("unhandledRejection", onRejection);
+	try {
+		const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+		r.ui.confirm.mockResolvedValueOnce(false);
+		r.ui.notify.mockImplementation(((message: string) => {
+			if (message.startsWith("Dropped")) throw new Error("stale ctx");
+		}) as any);
+		await r.start();
+		await flush();
+		await flush();
+		expect(r.entries().at(-1)).toEqual({ kind: "drop", id: "a" });
+		expect(rejections).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
+});
+
+test("a replayed schedule with a due time that is not a valid date is ignored", async () => {
+	const r = runtime([
+		schedule("a", at(11, 0), "Good"),
+		custom({ kind: "schedule", id: "b", due: 1e30, prompt: "Huge due", author: "user", chain: 0, session: "s1" }),
+	]);
+	await r.start();
+	expect(r.status()).toBe("⏰ 11:00 · in 1h · Good");
+});
+
+test("the tick reports a repeating error once, and again after a tick without error", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("10m Next");
+	let failure = "disk full";
+	r.pi.appendEntry.mockImplementation(() => {
+		throw new Error(failure);
+	});
+	const errors = () => r.ui.notify.mock.calls.filter((call: unknown[]) => call[1] === "error").map((call: unknown[]) => call[0]);
+	setSystemTime(new Date(T0 + 10 * MIN));
+	tick();
+	tick();
+	tick();
+	expect(errors()).toEqual(["Scheduled prompt: disk full"]);
+
+	failure = "disk gone";
+	tick();
+	tick();
+	expect(errors()).toEqual(["Scheduled prompt: disk full", "Scheduled prompt: disk gone"]);
+
+	r.setIdle(false);
+	tick(); // Nothing to send while busy: no error.
+	r.setIdle(true);
+	tick();
+	expect(errors()).toEqual(["Scheduled prompt: disk full", "Scheduled prompt: disk gone", "Scheduled prompt: disk gone"]);
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
 });

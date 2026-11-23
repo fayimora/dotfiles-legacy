@@ -129,7 +129,7 @@ export function rebuild(
 		const data = entry.data as Record<string, unknown>;
 		if (data.kind === "schedule") {
 			const { id, due, prompt, author } = data;
-			if (typeof id !== "string" || typeof prompt !== "string" || typeof due !== "number" || !Number.isFinite(due))
+			if (typeof id !== "string" || typeof prompt !== "string" || typeof due !== "number" || !isValidTime(due))
 				continue;
 			if (author !== "user" && author !== "agent") continue;
 			const s: Schedule = { id, due, prompt, author };
@@ -264,7 +264,8 @@ export default function later(pi: ExtensionAPI) {
 	const restore = (ctx: ExtensionContext) => {
 		const state = rebuild(ctx.sessionManager.getBranch() as BranchEntry[], sessionId);
 		({ pending, chain } = state);
-		held = undefined;
+		// A schedule still held (its drop failed) stays held, so the tick never sends it.
+		if (pending?.id !== held) held = undefined;
 		return state.elsewhere;
 	};
 
@@ -292,19 +293,24 @@ export default function later(pi: ExtensionAPI) {
 				`The prompt scheduled in the original session (${preview(elsewhere.prompt, 60)}) stays with that session and is not scheduled here.`,
 				"info",
 			);
+		// The last error the tick reported, so a repeating failure is reported once.
+		let lastError: string | undefined;
 		timer = setInterval(() => {
 			if (!current) return;
 			render();
 			try {
 				fire(current);
+				lastError = undefined;
 			} catch (error) {
 				// Often the session was replaced between ticks; session_shutdown cleans up.
-				report(current, `Scheduled prompt: ${errorText(error)}`);
+				const message = `Scheduled prompt: ${errorText(error)}`;
+				if (message !== lastError) report(current, message);
+				lastError = message;
 			}
 		}, TICK_MS);
 		timer.unref?.();
 		// Do not block startup on the dialog.
-		if (pending && pending.due <= Date.now()) void askOverdue(ctx, pending);
+		if (pending && pending.due <= Date.now()) void askOverdue(ctx, pending).catch(() => {});
 	});
 	pi.on("session_tree", async (_event, ctx) => {
 		if (!current) return;
@@ -346,29 +352,34 @@ export default function later(pi: ExtensionAPI) {
 			}
 			if (!text) {
 				text = (await ctx.ui.input("Send when?", "30m, 1h30m, 14:30 or tomorrow 09:00"))?.trim() ?? "";
-				if (!text || gen !== generation) return;
+				if (gen !== generation || !text) return;
 			}
 			const when = parseWhen(text, Date.now());
 			if (!when.ok) return ctx.ui.notify(USAGE, "warning");
 			// The id of the schedule the user agreed to replace. A schedule can appear while a
 			// dialog is open (the model may call schedule_prompt), so ask about each new one.
+			// The loop awaits only to ask, and leaves with nothing left to ask, so no await separates
+			// the last check from the commit below, and an inline prompt with nothing pending commits
+			// before any other command runs.
 			let agreed: string | undefined;
-			const mayReplace = async () => {
-				while (pending && pending.id !== agreed) {
+			let prompt = when.rest;
+			for (;;) {
+				if (gen !== generation) return;
+				if (pending && pending.id !== agreed) {
 					const s = pending;
 					const replace = await ctx.ui.confirm(
 						"Replace the scheduled prompt?",
 						`Due ${formatDue(s.due, Date.now(), true)}, scheduled by ${s.author}:\n\n${s.prompt}`,
 					);
-					if (!replace || gen !== generation) return false;
+					if (gen !== generation || !replace) return;
 					agreed = s.id;
-				}
-				return true;
-			};
-			if (!(await mayReplace())) return;
-			const prompt = when.rest || (await ctx.ui.editor("Prompt to send later:"))?.trim();
-			if (!prompt || gen !== generation) return;
-			if (!(await mayReplace())) return;
+				} else if (!prompt) {
+					const answer = await ctx.ui.editor("Prompt to send later:");
+					if (gen !== generation) return;
+					prompt = answer?.trim() ?? "";
+					if (!prompt) return;
+				} else break;
+			}
 			// Measure a duration from now, not from before the dialogs.
 			const final = parseWhen(text, Date.now());
 			if (!final.ok) return;
