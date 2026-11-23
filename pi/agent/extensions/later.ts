@@ -19,11 +19,17 @@
  * A 30-second tick compares the wall clock to the due time, so a schedule still fires
  * after the machine wakes from suspend. A due prompt waits until Pi is idle, then is sent
  * as a user message; your own prompts expand slash commands and skills, the model's are
- * sent as plain text. Schedules live in session entries, so they survive /reload and
- * resume. A schedule that fell due while the session was closed is not sent on its own:
- * Pi asks whether to send it now or drop it.
+ * sent as plain text. If sending fails, Pi says so; the prompt is not retried.
+ *
+ * Schedules live in session entries, so they survive /reload and resume. Pi writes no
+ * session file until the session has a message, so a schedule made before that is lost
+ * if Pi closes; /later warns about this. A schedule belongs to the session that made it:
+ * /fork and /clone copy the entry, but the prompt stays with the original session. A
+ * schedule that fell due while the session was closed is not sent on its own: Pi asks
+ * whether to send it now or drop it.
  */
 
+import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -34,13 +40,18 @@ const MAX_AGENT_CHAIN = 5;
 const STATUS_KEY = "later";
 const ENTRY_TYPE = "later";
 const USAGE = "Usage: /later <30m | 1h30m | 14:30 | tomorrow 09:00> [prompt], /later list, /later cancel";
+const UNSAVED =
+	"This session is not saved yet, so the prompt is lost if Pi is closed or the session is left before it fires.";
 
 type Author = "user" | "agent";
 type Schedule = { id: string; due: number; prompt: string; author: Author };
 
-/** Persisted under ENTRY_TYPE. `chain` on a schedule is the agent chain after it was made. */
+/**
+ * Persisted under ENTRY_TYPE. `chain` on a schedule is the agent chain after it was made;
+ * `session` is the id of the session that made it.
+ */
 type LaterEntry =
-	| ({ kind: "schedule"; chain: number } & Schedule)
+	| ({ kind: "schedule"; chain: number; session: string } & Schedule)
 	| { kind: "cancel" | "fire" | "drop"; id: string }
 	| { kind: "chain"; chain: number };
 
@@ -54,20 +65,27 @@ export function parseWhen(input: string, now: number): When {
 		const hours = Number(clock[2]);
 		const minutes = Number(clock[3]);
 		if (hours > 23 || minutes > 59) return { ok: false };
-		const date = new Date(now);
-		if (clock[1]) date.setDate(date.getDate() + 1);
-		date.setHours(hours, minutes, 0, 0);
-		if (!clock[1] && date.getTime() <= now) date.setDate(date.getDate() + 1);
-		return { ok: true, due: date.getTime(), rest: text.slice(clock[0].length).trim(), kind: "clock" };
+		// Pick the day before the time, so a time missing today (a daylight-saving gap) is
+		// not shifted by an hour before rolling over to tomorrow.
+		const today = new Date(now);
+		const on = (offset: number) =>
+			new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset, hours, minutes).getTime();
+		let due = on(clock[1] ? 1 : 0);
+		if (!clock[1] && due <= now) due = on(1);
+		if (!isValidTime(due)) return { ok: false };
+		return { ok: true, due, rest: text.slice(clock[0].length).trim(), kind: "clock" };
 	}
 	const duration = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?=\s|$)/i.exec(text);
 	if (duration && duration[0]) {
 		const [, d = "0", h = "0", m = "0"] = duration;
 		const ms = ((Number(d) * 24 + Number(h)) * 60 + Number(m)) * 60_000;
-		if (ms > 0) return { ok: true, due: now + ms, rest: text.slice(duration[0].length).trim(), kind: "duration" };
+		const due = now + ms;
+		if (ms > 0 && isValidTime(due)) return { ok: true, due, rest: text.slice(duration[0].length).trim(), kind: "duration" };
 	}
 	return { ok: false };
 }
+
+const isValidTime = (ms: number) => Number.isFinite(new Date(ms).getTime());
 
 /** 16:42 today, otherwise (or always with `withDate`) Tue, Nov 24 16:42. Always 24-hour. */
 export function formatDue(due: number, now: number, withDate = false): string {
@@ -93,34 +111,70 @@ export function preview(prompt: string, max = 24): string {
 
 type BranchEntry = { type?: string; customType?: string; data?: unknown };
 
-/** The pending schedule and agent chain at the end of the branch. */
-export function rebuild(entries: readonly BranchEntry[]): { pending?: Schedule; chain: number } {
+const isChain = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0;
+
+/**
+ * The pending schedule and agent chain at the end of the branch. A schedule made by another
+ * session (copied by /fork or /clone) is not pending here; it is returned as `elsewhere`.
+ */
+export function rebuild(
+	entries: readonly BranchEntry[],
+	sessionId: string,
+): { pending?: Schedule; elsewhere?: Schedule; chain: number } {
 	let pending: Schedule | undefined;
+	let elsewhere: Schedule | undefined;
 	let chain = 0;
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== ENTRY_TYPE || !entry.data) continue;
-		const data = entry.data as LaterEntry;
+		const data = entry.data as Record<string, unknown>;
 		if (data.kind === "schedule") {
-			pending = { id: data.id, due: data.due, prompt: data.prompt, author: data.author };
-			chain = data.chain;
-		} else if (data.kind === "chain") chain = data.chain;
-		else if (pending?.id === data.id) pending = undefined;
+			const { id, due, prompt, author } = data;
+			if (typeof id !== "string" || typeof prompt !== "string" || typeof due !== "number" || !Number.isFinite(due))
+				continue;
+			if (author !== "user" && author !== "agent") continue;
+			const s: Schedule = { id, due, prompt, author };
+			pending = data.session === sessionId ? s : undefined;
+			elsewhere = data.session === sessionId ? undefined : s;
+			if (isChain(data.chain)) chain = data.chain;
+		} else if (data.kind === "chain") {
+			if (isChain(data.chain)) chain = data.chain;
+		} else if (data.kind === "cancel" || data.kind === "fire" || data.kind === "drop") {
+			if (pending?.id === data.id) pending = undefined;
+			if (elsewhere?.id === data.id) elsewhere = undefined;
+		}
 	}
-	return { pending, chain };
+	return { pending, elsewhere, chain };
 }
 
 export default function later(pi: ExtensionAPI) {
 	let pending: Schedule | undefined;
 	let chain = 0;
 	let current: ExtensionContext | undefined;
-	// Bumped whenever the session starts or stops, so an answer to a dialog opened in an
-	// earlier session is ignored.
+	let sessionId = "";
+	// Bumped whenever the session starts, stops or changes branch, so an answer to a dialog
+	// opened before that is ignored.
 	let generation = 0;
 	// The overdue schedule Pi is asking about; the tick must not send it meanwhile.
 	let held: string | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 
 	const record = (data: LaterEntry) => pi.appendEntry(ENTRY_TYPE, data);
+
+	/** Notifies, ignoring a failure: the usual cause is a replaced session. */
+	const report = (ctx: ExtensionContext | undefined, message: string) => {
+		try {
+			ctx?.ui.notify(message, "error");
+		} catch {
+			// Nothing left to tell.
+		}
+	};
+	const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+	/** True while the session file is not on disk, so a schedule would not survive closing Pi. */
+	const unsaved = (ctx: ExtensionContext) => {
+		const file = ctx.sessionManager.getSessionFile();
+		return !file || !existsSync(file);
+	};
 
 	const render = () => {
 		if (!current) return;
@@ -136,9 +190,11 @@ export default function later(pi: ExtensionAPI) {
 		}
 	};
 
-	const schedule = (s: Schedule) => {
+	/** Persists first, so a failed append leaves nothing live in memory. */
+	const schedule = (s: Schedule, nextChain: number) => {
+		record({ kind: "schedule", ...s, chain: nextChain, session: sessionId });
 		pending = s;
-		record({ kind: "schedule", ...s, chain });
+		chain = nextChain;
 		render();
 	};
 
@@ -158,7 +214,12 @@ export default function later(pi: ExtensionAPI) {
 		record({ kind: "fire", id: s.id });
 		pending = undefined;
 		render();
-		pi.sendUserMessage(s.prompt, s.author === "user" ? { expandPromptTemplates: true } : undefined);
+		try {
+			pi.sendUserMessage(s.prompt, s.author === "user" ? { expandPromptTemplates: true } : undefined);
+		} catch (error) {
+			ctx.ui.notify(`The scheduled prompt was not sent (${errorText(error)}): ${preview(s.prompt, 60)}`, "error");
+			return;
+		}
 		ctx.ui.notify(`Sent scheduled prompt: ${preview(s.prompt, 60)}`, "info");
 		desktopNotify(preview(s.prompt, 120));
 	};
@@ -177,17 +238,34 @@ export default function later(pi: ExtensionAPI) {
 			// A dismissed or failed dialog counts as no.
 		}
 		if (gen !== generation || pending?.id !== s.id) return;
+		if (send) {
+			held = undefined;
+			try {
+				fire(ctx);
+			} catch (error) {
+				report(ctx, `Could not send the overdue scheduled prompt: ${errorText(error)}`);
+			}
+			return;
+		}
+		try {
+			record({ kind: "drop", id: s.id });
+		} catch (error) {
+			// Stay held, so the declined prompt is never sent by a later tick.
+			report(ctx, `Could not drop the overdue scheduled prompt (${errorText(error)}). /later cancel removes it.`);
+			return;
+		}
 		held = undefined;
-		if (send) return fire(ctx);
-		record({ kind: "drop", id: s.id });
 		pending = undefined;
 		render();
 		ctx.ui.notify("Dropped the overdue scheduled prompt.", "info");
 	};
 
+	/** Rebuilds state from the branch; returns a schedule left pending by another session. */
 	const restore = (ctx: ExtensionContext) => {
-		({ pending, chain } = rebuild(ctx.sessionManager.getBranch() as BranchEntry[]));
+		const state = rebuild(ctx.sessionManager.getBranch() as BranchEntry[], sessionId);
+		({ pending, chain } = state);
 		held = undefined;
+		return state.elsewhere;
 	};
 
 	const stop = () => {
@@ -206,15 +284,22 @@ export default function later(pi: ExtensionAPI) {
 		stop();
 		if (!ctx.hasUI) return;
 		current = ctx;
-		restore(ctx);
+		sessionId = ctx.sessionManager.getSessionId();
+		const elsewhere = restore(ctx);
 		render();
+		if (elsewhere)
+			ctx.ui.notify(
+				`The prompt scheduled in the original session (${preview(elsewhere.prompt, 60)}) stays with that session and is not scheduled here.`,
+				"info",
+			);
 		timer = setInterval(() => {
 			if (!current) return;
 			render();
 			try {
 				fire(current);
-			} catch {
-				// The session was replaced between ticks; session_shutdown cleans up.
+			} catch (error) {
+				// Often the session was replaced between ticks; session_shutdown cleans up.
+				report(current, `Scheduled prompt: ${errorText(error)}`);
 			}
 		}, TICK_MS);
 		timer.unref?.();
@@ -223,6 +308,7 @@ export default function later(pi: ExtensionAPI) {
 	});
 	pi.on("session_tree", async (_event, ctx) => {
 		if (!current) return;
+		generation++;
 		restore(ctx);
 		render();
 	});
@@ -234,8 +320,8 @@ export default function later(pi: ExtensionAPI) {
 
 	pi.on("input", async (event) => {
 		if (event.source === "extension" || chain === 0) return;
-		chain = 0;
 		record({ kind: "chain", chain: 0 });
+		chain = 0;
 	});
 
 	pi.registerCommand("later", {
@@ -248,10 +334,8 @@ export default function later(pi: ExtensionAPI) {
 				if (!pending) return ctx.ui.notify("Nothing scheduled.", "info");
 				const now = Date.now();
 				const left = pending.due > now ? `in ${formatSpan(pending.due - now)}` : "due now";
-				return ctx.ui.notify(
-					`Due ${formatDue(pending.due, now, true)} (${left}), scheduled by ${pending.author}:\n${pending.prompt}`,
-					"info",
-				);
+				const text = `Due ${formatDue(pending.due, now, true)} (${left}), scheduled by ${pending.author}:\n${pending.prompt}`;
+				return unsaved(ctx) ? ctx.ui.notify(`${text}\n${UNSAVED}`, "warning") : ctx.ui.notify(text, "info");
 			}
 			if (text === "cancel") {
 				if (!pending) return ctx.ui.notify("Nothing scheduled.", "info");
@@ -266,21 +350,32 @@ export default function later(pi: ExtensionAPI) {
 			}
 			const when = parseWhen(text, Date.now());
 			if (!when.ok) return ctx.ui.notify(USAGE, "warning");
-			if (pending) {
-				const replace = await ctx.ui.confirm(
-					"Replace the scheduled prompt?",
-					`Due ${formatDue(pending.due, Date.now(), true)}, scheduled by ${pending.author}:\n\n${pending.prompt}`,
-				);
-				if (!replace || gen !== generation) return;
-			}
+			// The id of the schedule the user agreed to replace. A schedule can appear while a
+			// dialog is open (the model may call schedule_prompt), so ask about each new one.
+			let agreed: string | undefined;
+			const mayReplace = async () => {
+				while (pending && pending.id !== agreed) {
+					const s = pending;
+					const replace = await ctx.ui.confirm(
+						"Replace the scheduled prompt?",
+						`Due ${formatDue(s.due, Date.now(), true)}, scheduled by ${s.author}:\n\n${s.prompt}`,
+					);
+					if (!replace || gen !== generation) return false;
+					agreed = s.id;
+				}
+				return true;
+			};
+			if (!(await mayReplace())) return;
 			const prompt = when.rest || (await ctx.ui.editor("Prompt to send later:"))?.trim();
 			if (!prompt || gen !== generation) return;
+			if (!(await mayReplace())) return;
 			// Measure a duration from now, not from before the dialogs.
 			const final = parseWhen(text, Date.now());
 			if (!final.ok) return;
-			chain = 0;
-			schedule({ id: crypto.randomUUID(), due: final.due, prompt, author: "user" });
-			ctx.ui.notify(`Scheduled for ${formatDue(final.due, Date.now(), true)} (in ${formatSpan(final.due - Date.now())}).`, "info");
+			schedule({ id: crypto.randomUUID(), due: final.due, prompt, author: "user" }, 0);
+			const confirmation = `Scheduled for ${formatDue(final.due, Date.now(), true)} (in ${formatSpan(final.due - Date.now())}).`;
+			if (unsaved(ctx)) ctx.ui.notify(`${confirmation} ${UNSAVED}`, "warning");
+			else ctx.ui.notify(confirmation, "info");
 		},
 	});
 
@@ -324,9 +419,8 @@ export default function later(pi: ExtensionAPI) {
 				);
 			if (when.due - now < MIN_AGENT_DELAY_MS)
 				throw new Error("The due time is less than a minute away; schedule at least one minute ahead.");
-			chain++;
 			const id = crypto.randomUUID();
-			schedule({ id, due: when.due, prompt, author: "agent" });
+			schedule({ id, due: when.due, prompt, author: "agent" }, chain + 1);
 			const due = formatDue(when.due, now, true);
 			return {
 				content: [{ type: "text", text: `Scheduled for ${due} (in ${formatSpan(when.due - now)}). It will arrive as a user message in this session.` }],

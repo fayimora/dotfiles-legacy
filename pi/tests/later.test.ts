@@ -42,7 +42,7 @@ const tick = () => {
 };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function runtime(branch: Entry[] = [], options: { hasUI?: boolean } = {}) {
+function runtime(branch: Entry[] = [], options: { hasUI?: boolean; sessionId?: string; sessionFile?: string | null } = {}) {
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, Handler>();
 	const tools = new Map<string, any>();
@@ -69,7 +69,12 @@ function runtime(branch: Entry[] = [], options: { hasUI?: boolean } = {}) {
 		hasUI: options.hasUI ?? true,
 		ui,
 		isIdle: () => idle,
-		sessionManager: { getBranch: () => branch },
+		sessionManager: {
+			getBranch: () => branch,
+			getSessionId: () => options.sessionId ?? "s1",
+			// An existing file stands in for a saved session; null means none yet.
+			getSessionFile: () => (options.sessionFile === null ? undefined : (options.sessionFile ?? import.meta.path)),
+		},
 	};
 	const emit = (name: string, event: object = {}) => handlers.get(name)?.(event, ctx);
 	shutdowns.push(() => emit("session_shutdown"));
@@ -88,11 +93,12 @@ function runtime(branch: Entry[] = [], options: { hasUI?: boolean } = {}) {
 }
 
 const at = (h: number, m: number, dayOffset = 0) => new Date(2026, 10, 23 + dayOffset, h, m, 0, 0).getTime();
-const schedule = (id: string, due: number, prompt: string, author = "user", chain = 0): Entry => ({
+const schedule = (id: string, due: number, prompt: string, author = "user", chain = 0, session = "s1"): Entry => ({
 	type: "custom",
 	customType: "later",
-	data: { kind: "schedule", id, due, prompt, author, chain },
+	data: { kind: "schedule", id, due, prompt, author, chain, session },
 });
+const custom = (data: object): Entry => ({ type: "custom", customType: "later", data });
 
 // Parser
 
@@ -111,6 +117,26 @@ test("parseWhen reads clock times, rolling a past time to tomorrow", () => {
 	expect(parseWhen("tomorrow 23:00", T0)).toMatchObject({ ok: true, due: at(23, 0, 1) });
 });
 
+test("parseWhen rolls a clock time missing today (daylight saving) to that time tomorrow", () => {
+	const saved = process.env.TZ;
+	process.env.TZ = "America/New_York";
+	try {
+		// 8 Mar 2026: New York clocks jump from 02:00 to 03:00.
+		const now = new Date(2026, 2, 8, 13, 0).getTime();
+		expect(new Date(2026, 2, 8, 2, 30).getHours()).toBe(3); // The zone is in effect.
+		expect(parseWhen("02:30 x", now)).toMatchObject({ ok: true, due: new Date(2026, 2, 9, 2, 30).getTime() });
+		expect(new Date((parseWhen("02:30 x", now) as { due: number }).due).getHours()).toBe(2);
+	} finally {
+		if (saved === undefined) delete process.env.TZ;
+		else process.env.TZ = saved;
+	}
+});
+
+test("parseWhen rejects a duration too long to represent", () => {
+	expect(parseWhen(`${"9".repeat(310)}d x`, T0)).toEqual({ ok: false });
+	expect(parseWhen("999999999d x", T0)).toEqual({ ok: false });
+});
+
 test("parseWhen rejects anything else", () => {
 	for (const input of ["", "soon", "0m", "0h0m", "25:00", "12:60", "tomorrow", "tomorrow 24:00", "30", "30s", "m", "1h30", "12:3", "30mins"])
 		expect(parseWhen(input, T0)).toEqual({ ok: false });
@@ -124,7 +150,15 @@ test("/later 2h <prompt> sets the footer and persists the schedule", async () =>
 	await r.later("2h Run the full test suite please");
 	expect(r.status()).toBe("⏰ 12:00 · in 2h · Run the full test suite…");
 	expect(r.entries()).toEqual([
-		{ kind: "schedule", id: expect.any(String), due: T0 + 120 * MIN, prompt: "Run the full test suite please", author: "user", chain: 0 },
+		{
+			kind: "schedule",
+			id: expect.any(String),
+			due: T0 + 120 * MIN,
+			prompt: "Run the full test suite please",
+			author: "user",
+			chain: 0,
+			session: "s1",
+		},
 	]);
 	expect(r.ui.notify).toHaveBeenCalledWith(expect.stringContaining("12:00"), "info");
 });
@@ -352,7 +386,7 @@ test("the tool refuses a delay under one minute", async () => {
 	expect(r.entries()).toEqual([]);
 });
 
-test("the agent chain is capped, resets on user input and survives a rebuild", async () => {
+test("the agent chain is capped and survives a rebuild", async () => {
 	const branch: Entry[] = [];
 	const r = runtime(branch);
 	await r.start();
@@ -364,18 +398,25 @@ test("the agent chain is capped, resets on user input and survives a rebuild", a
 	const reloaded = runtime(branch);
 	await reloaded.start();
 	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).rejects.toThrow(/in a row/);
+});
 
-	// Extension input does not reset it; user input does, recorded once.
-	await reloaded.emit("input", { text: "fired", source: "extension" });
-	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).rejects.toThrow(/in a row/);
-	await reloaded.emit("input", { text: "go on", source: "interactive" });
-	await reloaded.emit("input", { text: "and more", source: "rpc" });
-	expect(reloaded.entries().filter((e) => e.kind === "chain")).toEqual([{ kind: "chain", chain: 0 }]);
-	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).resolves.toBeDefined();
+test("interactive and rpc input each reset the agent chain, recorded once; extension input does not", async () => {
+	for (const source of ["interactive", "rpc"]) {
+		const r = runtime([schedule("a", at(11, 0), "Agent", "agent", 5)]);
+		await r.start();
+		await r.emit("input", { text: "fired", source: "extension" });
+		await expect(r.tool({ prompt: "next", delay: "5m" })).rejects.toThrow(/in a row/);
+		expect(r.entries().filter((e) => e.kind === "chain")).toEqual([]);
 
-	const again = runtime(branch);
-	await again.start();
-	expect(again.entries().at(-1)).toMatchObject({ kind: "schedule", chain: 1 });
+		await r.emit("input", { text: "go on", source });
+		await r.emit("input", { text: "and more", source });
+		expect(r.entries().filter((e) => e.kind === "chain")).toEqual([{ kind: "chain", chain: 0 }]);
+		await r.tool({ prompt: "next", delay: "5m" });
+
+		const again = runtime(r.branch);
+		await again.start();
+		expect(again.entries().at(-1)).toMatchObject({ kind: "schedule", chain: 1 });
+	}
 });
 
 test("scheduling with /later resets the agent chain", async () => {
@@ -400,4 +441,226 @@ test("session_shutdown clears the timer and the status", async () => {
 	setSystemTime(new Date(T0 + 20 * MIN));
 	tick();
 	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
+
+// Unsaved session
+
+test("/later warns when the session file does not exist yet, and /later list repeats it", async () => {
+	for (const sessionFile of [null, "/nonexistent/later-test/session.jsonl"]) {
+		const r = runtime([], { sessionFile });
+		await r.start();
+		await r.later("2h Ping");
+		expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(/^Scheduled for .*not saved yet.*lost/s), "warning");
+		expect(r.status()).toContain("Ping");
+		await r.later("list");
+		expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(/Ping\n.*not saved yet/s), "warning");
+	}
+	const saved = runtime();
+	await saved.start();
+	await saved.later("2h Ping");
+	await saved.later("list");
+	expect(saved.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("not saved"), expect.anything());
+});
+
+// Fork and clone
+
+test("a schedule copied from another session is not pending here, but its chain is inherited", async () => {
+	const r = runtime([schedule("a", at(11, 0), "Original prompt", "agent", 5, "s0")]);
+	await r.start();
+	expect(r.status()).toBeUndefined();
+	expect(r.ui.notify).toHaveBeenCalledTimes(1);
+	expect(r.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/Original prompt.*stays with that session/), "info");
+	await expect(r.tool({ prompt: "x", delay: "5m" })).rejects.toThrow(/in a row/);
+	setSystemTime(new Date(at(12, 0)));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+
+	// The same entry in its own session is pending.
+	const own = runtime([schedule("a", at(13, 0), "Original prompt", "agent", 5, "s0")], { sessionId: "s0" });
+	await own.start();
+	expect(own.status()).toContain("Original prompt");
+});
+
+test("no notice for a copied schedule that already ended or was replaced here", async () => {
+	const ended = runtime([schedule("a", at(11, 0), "Old", "user", 0, "s0"), custom({ kind: "fire", id: "a" })]);
+	await ended.start();
+	expect(ended.ui.notify).not.toHaveBeenCalled();
+
+	const replaced = runtime([schedule("a", at(11, 0), "Old", "user", 0, "s0"), schedule("b", at(12, 0), "Mine")]);
+	await replaced.start();
+	expect(replaced.ui.notify).not.toHaveBeenCalled();
+	expect(replaced.status()).toContain("Mine");
+});
+
+// Failed appends
+
+test("a failed append changes nothing in memory", async () => {
+	const fail = () => {
+		throw new Error("disk full");
+	};
+	const r = runtime([schedule("a", at(11, 0), "Agent", "agent", 4)]);
+	await r.start();
+
+	r.pi.appendEntry.mockImplementationOnce(fail);
+	await expect(r.tool({ prompt: "Failed", delay: "5m" })).rejects.toThrow(/disk full/);
+	expect(r.status()).toContain("Agent");
+	await r.tool({ prompt: "Fifth", delay: "5m" }); // The chain did not move on the failure.
+	await expect(r.tool({ prompt: "Sixth", delay: "5m" })).rejects.toThrow(/in a row/);
+
+	r.pi.appendEntry.mockImplementationOnce(fail);
+	await r.emit("input", { text: "hi", source: "interactive" }).catch(() => {});
+	await expect(r.tool({ prompt: "Sixth", delay: "5m" })).rejects.toThrow(/in a row/);
+
+	r.pi.appendEntry.mockImplementationOnce(fail);
+	await expect(r.later("cancel")).rejects.toThrow(/disk full/);
+	expect(r.status()).toContain("Fifth");
+
+	r.pi.appendEntry.mockImplementationOnce(fail);
+	r.ui.confirm.mockResolvedValueOnce(true);
+	await expect(r.later("1h Mine")).rejects.toThrow(/disk full/);
+	expect(r.status()).toContain("Fifth");
+	await expect(r.tool({ prompt: "Sixth", delay: "5m" })).rejects.toThrow(/in a row/); // /later did not reset it.
+	setSystemTime(new Date(T0 + 61 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("Fifth", undefined);
+});
+
+test("a failed fire record keeps the schedule and the tick reports the error", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("10m Next");
+	r.pi.appendEntry.mockImplementationOnce(() => {
+		throw new Error("disk full");
+	});
+	setSystemTime(new Date(T0 + 10 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("disk full"), "error");
+	expect(r.status()).toContain("Next");
+
+	// A failing report is ignored.
+	r.pi.appendEntry.mockImplementationOnce(() => {
+		throw new Error("disk full");
+	});
+	r.ui.notify.mockImplementationOnce(() => {
+		throw new Error("stale ctx");
+	});
+	expect(() => tick()).not.toThrow();
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+});
+
+test("a failed drop keeps the overdue schedule held and says how to remove it", async () => {
+	const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+	r.ui.confirm.mockResolvedValueOnce(false);
+	r.pi.appendEntry.mockImplementationOnce(() => {
+		throw new Error("disk full");
+	});
+	await r.start();
+	await flush();
+	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(/Could not drop.*\/later cancel/), "error");
+	expect(r.entries()).toHaveLength(1);
+	tick();
+	await r.emit("agent_settled", { aborted: false });
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	await r.later("cancel");
+	expect(r.status()).toBeUndefined();
+});
+
+test("a failed drop report never rejects", async () => {
+	const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+	r.ui.confirm.mockResolvedValueOnce(false);
+	r.pi.appendEntry.mockImplementationOnce(() => {
+		throw new Error("disk full");
+	});
+	r.ui.notify.mockImplementationOnce(() => {
+		throw new Error("stale ctx");
+	});
+	await r.start();
+	await flush(); // An unhandled rejection would fail the run.
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
+
+// Competing schedules
+
+test("/later asks before replacing a schedule that appeared while a dialog was open", async () => {
+	for (const replace of [false, true]) {
+		const r = runtime();
+		await r.start();
+		r.ui.editor.mockImplementationOnce(async () => {
+			await r.tool({ prompt: "Agent check", delay: "20m" });
+			return "Mine";
+		});
+		r.ui.confirm.mockResolvedValueOnce(replace);
+		await r.later("1h");
+		expect(r.ui.confirm).toHaveBeenCalledTimes(1);
+		expect(r.ui.confirm).toHaveBeenCalledWith("Replace the scheduled prompt?", expect.stringContaining("Agent check"));
+		expect(r.status()).toContain(replace ? "Mine" : "Agent check");
+	}
+});
+
+test("/later does not ask again about the schedule the user already agreed to replace", async () => {
+	const r = runtime();
+	await r.start();
+	await r.tool({ prompt: "Agent check", delay: "20m" });
+	r.ui.editor.mockResolvedValueOnce("Mine");
+	await r.later("1h");
+	expect(r.ui.confirm).toHaveBeenCalledTimes(1);
+	expect(r.status()).toContain("Mine");
+});
+
+test("a /later dialog answered after a branch switch is ignored", async () => {
+	const r = runtime();
+	await r.start();
+	r.ui.editor.mockImplementationOnce(async () => {
+		await r.emit("session_tree", {});
+		return "Mine";
+	});
+	await r.later("1h");
+	expect(r.entries()).toEqual([]);
+	expect(r.status()).toBeUndefined();
+});
+
+// Failed send
+
+test("a failed send is reported and not retried", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("10m Deploy the thing");
+	r.pi.sendUserMessage.mockImplementationOnce(() => {
+		throw new Error("agent gone");
+	});
+	setSystemTime(new Date(T0 + 10 * MIN));
+	tick();
+	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(/not sent.*Deploy the thing/), "error");
+	expect(r.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("Sent scheduled prompt"), "info");
+	expect(r.pi.exec).not.toHaveBeenCalled();
+	expect(r.entries().at(-1)).toEqual({ kind: "fire", id: r.entries()[0].id });
+	expect(r.status()).toBeUndefined();
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+});
+
+// Defensive rebuild
+
+test("malformed or unknown entries are ignored on rebuild", async () => {
+	const r = runtime([
+		schedule("a", at(11, 0), "Good", "agent", 2),
+		custom({ kind: "schedule", id: "b", due: "soon", prompt: "Bad due", author: "user", chain: 0, session: "s1" }),
+		custom({ kind: "schedule", id: "c", due: at(12, 0), prompt: "Bad author", author: "bot", chain: 0, session: "s1" }),
+		custom({ kind: "schedule", id: 7, due: at(12, 0), prompt: "Bad id", author: "user", chain: 0, session: "s1" }),
+		custom({ kind: "schedule", id: "d", due: at(12, 0), prompt: 42, author: "user", chain: 0, session: "s1" }),
+		custom({ kind: "schedule", id: "e", due: null, prompt: "Null due", author: "user", chain: 0, session: "s1" }),
+		custom({ kind: "chain", chain: -1 }),
+		custom({ kind: "chain", chain: 1.5 }),
+		custom({ kind: "chain", chain: "0" }),
+		custom({ kind: "pause", id: "a" }),
+	]);
+	await r.start();
+	expect(r.status()).toContain("Good");
+	// Chain is still 2: three more allowed, then the limit.
+	for (let i = 0; i < 3; i++) await r.tool({ prompt: `step ${i}`, delay: "5m" });
+	await expect(r.tool({ prompt: "over", delay: "5m" })).rejects.toThrow(/in a row/);
 });
