@@ -117,6 +117,13 @@ test("parseWhen reads clock times, rolling a past time to tomorrow", () => {
 	expect(parseWhen("tomorrow 23:00", T0)).toMatchObject({ ok: true, due: at(23, 0, 1) });
 });
 
+test("parseWhen reads today HH:MM, and fails with a reason once that time has passed", () => {
+	expect(parseWhen("today 17:41  Ping", T0)).toEqual({ ok: true, due: at(17, 41), rest: "Ping", kind: "clock" });
+	expect(parseWhen("Today 10:01", T0)).toMatchObject({ ok: true, due: at(10, 1) });
+	for (const input of ["today 10:00", "today 9:05 x"])
+		expect(parseWhen(input, T0)).toEqual({ ok: false, reason: expect.stringContaining("already passed today") });
+});
+
 test("parseWhen rolls a clock time missing today (daylight saving) to that time tomorrow", () => {
 	const saved = process.env.TZ;
 	process.env.TZ = "America/New_York";
@@ -138,7 +145,7 @@ test("parseWhen rejects a duration too long to represent", () => {
 });
 
 test("parseWhen rejects anything else", () => {
-	for (const input of ["", "soon", "0m", "0h0m", "25:00", "12:60", "tomorrow", "tomorrow 24:00", "30", "30s", "m", "1h30", "12:3", "30mins"])
+	for (const input of ["", "soon", "0m", "0h0m", "25:00", "12:60", "tomorrow", "tomorrow 24:00", "today", "today 24:00", "today 30m", "30", "30s", "m", "1h30", "12:3", "30mins"])
 		expect(parseWhen(input, T0)).toEqual({ ok: false });
 });
 
@@ -185,6 +192,17 @@ test("/later <when> asks for the prompt; /later asks for the time first; cancell
 	r.ui.input.mockResolvedValueOnce("");
 	await r.later("");
 	expect(r.entries()).toHaveLength(1);
+});
+
+test("/later today HH:MM schedules for today; a passed time says why and schedules nothing", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("today 09:30 Ping");
+	expect(r.ui.notify).toHaveBeenCalledWith("09:30 has already passed today.", "warning");
+	expect(r.entries()).toEqual([]);
+	await r.later("today 17:41  Ping");
+	expect(r.entries()).toHaveLength(1);
+	expect(r.entries()[0]).toMatchObject({ kind: "schedule", due: at(17, 41), prompt: "Ping", author: "user" });
 });
 
 test("an unparseable time shows usage and schedules nothing", async () => {
@@ -376,6 +394,7 @@ test("the tool refuses bad timing arguments", async () => {
 	await expect(r.tool({ prompt: "x", at: "25:00" })).rejects.toThrow(/at/);
 	await expect(r.tool({ prompt: "x", delay: "14:00" })).rejects.toThrow(/delay/);
 	await expect(r.tool({ prompt: "x", at: "10:00" })).resolves.toBeDefined(); // tomorrow
+	await expect(r.tool({ prompt: "x", at: "today 09:00" })).rejects.toThrow(/already passed today/);
 });
 
 test("the tool refuses a delay under one minute", async () => {

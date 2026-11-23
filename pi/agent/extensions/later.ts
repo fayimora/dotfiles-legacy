@@ -3,6 +3,7 @@
  *
  *   /later 30m Run the full test suite    in 30 minutes
  *   /later 14:30 /review src              today at 14:30, or tomorrow if that has passed
+ *   /later today 14:30 /review src        today at 14:30, or an error if that has passed
  *   /later tomorrow 09:00 Check the CI    tomorrow at 09:00
  *   /later 2h                             asks for the prompt in an editor
  *   /later                                asks for the time, then the prompt
@@ -39,7 +40,7 @@ const MAX_AGENT_CHAIN = 5;
 
 const STATUS_KEY = "later";
 const ENTRY_TYPE = "later";
-const USAGE = "Usage: /later <30m | 1h30m | 14:30 | tomorrow 09:00> [prompt], /later list, /later cancel";
+const USAGE = "Usage: /later <30m | 1h30m | 14:30 | today 14:30 | tomorrow 09:00> [prompt], /later list, /later cancel";
 const UNSAVED =
 	"This session is not saved yet, so the prompt is lost if Pi is closed or the session is left before it fires.";
 
@@ -55,12 +56,18 @@ type LaterEntry =
 	| { kind: "cancel" | "fire" | "drop"; id: string }
 	| { kind: "chain"; chain: number };
 
-export type When = { ok: true; due: number; rest: string; kind: "duration" | "clock" } | { ok: false };
+/** A failure carries a `reason` when the input was understood but cannot be scheduled. */
+export type When =
+	| { ok: true; due: number; rest: string; kind: "duration" | "clock" }
+	| { ok: false; reason?: string };
 
-/** Reads `30m`, `1h30m`, `1d`, `14:30` or `tomorrow 09:00` from the start of the input. */
+/**
+ * Reads `30m`, `1h30m`, `1d`, `14:30`, `today 14:30` or `tomorrow 09:00` from the start of the
+ * input. A bare clock time that has passed rolls to tomorrow; with `today` it fails instead.
+ */
 export function parseWhen(input: string, now: number): When {
 	const text = input.trimStart();
-	const clock = /^(tomorrow\s+)?(\d{1,2}):(\d{2})(?=\s|$)/i.exec(text);
+	const clock = /^(?:(today|tomorrow)\s+)?(\d{1,2}):(\d{2})(?=\s|$)/i.exec(text);
 	if (clock) {
 		const hours = Number(clock[2]);
 		const minutes = Number(clock[3]);
@@ -70,8 +77,12 @@ export function parseWhen(input: string, now: number): When {
 		const today = new Date(now);
 		const on = (offset: number) =>
 			new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset, hours, minutes).getTime();
-		let due = on(clock[1] ? 1 : 0);
-		if (!clock[1] && due <= now) due = on(1);
+		const day = clock[1]?.toLowerCase();
+		let due = on(day === "tomorrow" ? 1 : 0);
+		if (due <= now) {
+			if (day === "today") return { ok: false, reason: `${clock[2]}:${clock[3]} has already passed today.` };
+			if (!day) due = on(1);
+		}
 		if (!isValidTime(due)) return { ok: false };
 		return { ok: true, due, rest: text.slice(clock[0].length).trim(), kind: "clock" };
 	}
@@ -355,7 +366,7 @@ export default function later(pi: ExtensionAPI) {
 				if (gen !== generation || !text) return;
 			}
 			const when = parseWhen(text, Date.now());
-			if (!when.ok) return ctx.ui.notify(USAGE, "warning");
+			if (!when.ok) return ctx.ui.notify(when.reason ?? USAGE, "warning");
 			// The id of the schedule the user agreed to replace. A schedule can appear while a
 			// dialog is open (the model may call schedule_prompt), so ask about each new one.
 			// The loop awaits only to ask, and leaves with nothing left to ask, so no await separates
@@ -382,7 +393,8 @@ export default function later(pi: ExtensionAPI) {
 			}
 			// Measure a duration from now, not from before the dialogs.
 			const final = parseWhen(text, Date.now());
-			if (!final.ok) return;
+			// A `today` time can pass while a dialog is open.
+			if (!final.ok) return ctx.ui.notify(final.reason ?? USAGE, "warning");
 			schedule({ id: crypto.randomUUID(), due: final.due, prompt, author: "user" }, 0);
 			const confirmation = `Scheduled for ${formatDue(final.due, Date.now(), true)} (in ${formatSpan(final.due - Date.now())}).`;
 			if (unsaved(ctx)) ctx.ui.notify(`${confirmation} ${UNSAVED}`, "warning");
@@ -422,6 +434,7 @@ export default function later(pi: ExtensionAPI) {
 			if (hasDelay === hasAt) throw new Error("Give exactly one of `delay` or `at`.");
 			const now = Date.now();
 			const when = parseWhen((hasDelay ? params.delay : params.at) ?? "", now);
+			if (hasAt && !when.ok && when.reason) throw new Error(when.reason);
 			if (!when.ok || when.rest || when.kind !== (hasDelay ? "duration" : "clock"))
 				throw new Error(
 					hasDelay
