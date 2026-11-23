@@ -1,0 +1,403 @@
+import { afterEach, beforeEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+
+mock.module("typebox", () => ({
+	Type: {
+		Object: (properties: object) => ({ type: "object", properties }),
+		String: (options: object = {}) => ({ type: "string", ...options }),
+		Optional: (schema: object) => ({ ...schema, optional: true }),
+	},
+}));
+
+const { default: later, parseWhen } = await import("../agent/extensions/later");
+
+type Handler = (...args: any[]) => any;
+type Entry = { type: string; customType?: string; data?: any };
+const shutdowns: (() => Promise<void>)[] = [];
+
+// Fixed local time: Mon Nov 23 2026 10:00:00.
+const T0 = new Date(2026, 10, 23, 10, 0, 0, 0).getTime();
+const MIN = 60_000;
+let ticks: (() => void)[] = [];
+
+beforeEach(() => {
+	setSystemTime(new Date(T0));
+	ticks = [];
+	spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void) => {
+		ticks.push(callback);
+		return ticks.length;
+	}) as any);
+	spyOn(globalThis, "clearInterval").mockImplementation(((id: number) => {
+		ticks[id - 1] = () => {};
+	}) as any);
+});
+
+afterEach(async () => {
+	for (const shutdown of shutdowns.splice(0)) await shutdown();
+	setSystemTime();
+	mock.restore();
+});
+
+const tick = () => {
+	for (const callback of ticks) callback();
+};
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function runtime(branch: Entry[] = [], options: { hasUI?: boolean } = {}) {
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, Handler>();
+	const tools = new Map<string, any>();
+	const pi = {
+		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		registerCommand: (name: string, { handler }: { handler: Handler }) => commands.set(name, handler),
+		registerTool: (tool: any) => tools.set(tool.name, tool),
+		appendEntry: mock((customType: string, data: unknown) => branch.push({ type: "custom", customType, data })),
+		sendUserMessage: mock(() => {}),
+		exec: mock(() => Promise.reject(new Error("notify-send: not found"))),
+	};
+	later(pi as never);
+	let status: string | undefined;
+	let idle = true;
+	const ui = {
+		theme: { fg: (_color: string, text: string) => text },
+		setStatus: mock((_key: string, text?: string) => (status = text)),
+		notify: mock(() => {}),
+		confirm: mock(async () => true as boolean | undefined),
+		input: mock(async () => undefined as string | undefined),
+		editor: mock(async () => undefined as string | undefined),
+	};
+	const ctx = {
+		hasUI: options.hasUI ?? true,
+		ui,
+		isIdle: () => idle,
+		sessionManager: { getBranch: () => branch },
+	};
+	const emit = (name: string, event: object = {}) => handlers.get(name)?.(event, ctx);
+	shutdowns.push(() => emit("session_shutdown"));
+	return {
+		pi,
+		ui,
+		branch,
+		emit,
+		start: () => emit("session_start", { reason: "startup" }),
+		later: (args: string) => commands.get("later")!(args, ctx),
+		tool: (params: object) => tools.get("schedule_prompt").execute("call-1", params, undefined, undefined, ctx),
+		status: () => status,
+		setIdle: (value: boolean) => (idle = value),
+		entries: () => branch.filter((e) => e.customType === "later").map((e) => e.data),
+	};
+}
+
+const at = (h: number, m: number, dayOffset = 0) => new Date(2026, 10, 23 + dayOffset, h, m, 0, 0).getTime();
+const schedule = (id: string, due: number, prompt: string, author = "user", chain = 0): Entry => ({
+	type: "custom",
+	customType: "later",
+	data: { kind: "schedule", id, due, prompt, author, chain },
+});
+
+// Parser
+
+test("parseWhen reads durations", () => {
+	expect(parseWhen("30m do it", T0)).toEqual({ ok: true, due: T0 + 30 * MIN, rest: "do it", kind: "duration" });
+	expect(parseWhen("2h", T0)).toMatchObject({ ok: true, due: T0 + 120 * MIN, rest: "" });
+	expect(parseWhen("1h30m x", T0)).toMatchObject({ ok: true, due: T0 + 90 * MIN, rest: "x" });
+	expect(parseWhen("1d", T0)).toMatchObject({ ok: true, due: T0 + 24 * 60 * MIN });
+});
+
+test("parseWhen reads clock times, rolling a past time to tomorrow", () => {
+	expect(parseWhen("14:30 later", T0)).toEqual({ ok: true, due: at(14, 30), rest: "later", kind: "clock" });
+	expect(parseWhen("9:05", T0)).toMatchObject({ ok: true, due: at(9, 5, 1) });
+	expect(parseWhen("10:00", T0)).toMatchObject({ ok: true, due: at(10, 0, 1) });
+	expect(parseWhen("tomorrow 09:00 check", T0)).toEqual({ ok: true, due: at(9, 0, 1), rest: "check", kind: "clock" });
+	expect(parseWhen("tomorrow 23:00", T0)).toMatchObject({ ok: true, due: at(23, 0, 1) });
+});
+
+test("parseWhen rejects anything else", () => {
+	for (const input of ["", "soon", "0m", "0h0m", "25:00", "12:60", "tomorrow", "tomorrow 24:00", "30", "30s", "m", "1h30", "12:3", "30mins"])
+		expect(parseWhen(input, T0)).toEqual({ ok: false });
+});
+
+// Command
+
+test("/later 2h <prompt> sets the footer and persists the schedule", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("2h Run the full test suite please");
+	expect(r.status()).toBe("⏰ 12:00 · in 2h · Run the full test suite…");
+	expect(r.entries()).toEqual([
+		{ kind: "schedule", id: expect.any(String), due: T0 + 120 * MIN, prompt: "Run the full test suite please", author: "user", chain: 0 },
+	]);
+	expect(r.ui.notify).toHaveBeenCalledWith(expect.stringContaining("12:00"), "info");
+});
+
+test("the footer shows the date when the schedule is not today", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("tomorrow 09:00 Check CI");
+	expect(r.status()).toMatch(/^⏰ .+ 09:00 · in 23h · Check CI$/);
+});
+
+test("/later <when> asks for the prompt; /later asks for the time first; cancelling schedules nothing", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("30m");
+	expect(r.ui.editor).toHaveBeenCalledTimes(1);
+	expect(r.entries()).toEqual([]);
+
+	r.ui.input.mockResolvedValueOnce("45m");
+	r.ui.editor.mockResolvedValueOnce("Deploy");
+	await r.later("");
+	expect(r.entries()).toMatchObject([{ kind: "schedule", due: T0 + 45 * MIN, prompt: "Deploy" }]);
+
+	r.ui.input.mockResolvedValueOnce("");
+	await r.later("");
+	expect(r.entries()).toHaveLength(1);
+});
+
+test("an unparseable time shows usage and schedules nothing", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("whenever do it");
+	expect(r.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Usage"), "warning");
+	expect(r.entries()).toEqual([]);
+	expect(r.status()).toBeUndefined();
+});
+
+test("/later list and /later cancel", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("1h Ping me");
+	await r.later("list");
+	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringMatching(/in 1h.*by user:\nPing me$/s), "info");
+	await r.later("cancel");
+	expect(r.status()).toBeUndefined();
+	expect(r.entries().at(-1)).toEqual({ kind: "cancel", id: r.entries()[0].id });
+	setSystemTime(new Date(T0 + 61 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
+
+test("replacing a pending schedule asks first", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("1h First");
+	r.ui.confirm.mockResolvedValueOnce(false);
+	await r.later("2h Second");
+	expect(r.status()).toContain("First");
+	expect(r.entries()).toHaveLength(1);
+
+	r.ui.confirm.mockResolvedValueOnce(true);
+	await r.later("2h Third");
+	expect(r.ui.confirm).toHaveBeenCalledTimes(2);
+	expect(r.status()).toContain("Third");
+	setSystemTime(new Date(T0 + 3 * 60 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("Third", { expandPromptTemplates: true });
+});
+
+// Firing
+
+test("a due user schedule is sent exactly once, expanding templates", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("30m /review src");
+	setSystemTime(new Date(T0 + 29 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	setSystemTime(new Date(T0 + 30 * MIN));
+	tick();
+	tick();
+	await r.emit("agent_settled", { aborted: false });
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("/review src", { expandPromptTemplates: true });
+	expect(r.entries().at(-1)).toEqual({ kind: "fire", id: r.entries()[0].id });
+	expect(r.status()).toBeUndefined();
+	expect(r.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("/review src"), "info");
+	expect(r.pi.exec).toHaveBeenCalledWith("notify-send", expect.any(Array));
+	await flush(); // The rejected notify-send must not surface.
+});
+
+test("a due agent schedule is sent as plain text", async () => {
+	const r = runtime();
+	await r.start();
+	await r.tool({ prompt: "Check the build", delay: "5m" });
+	setSystemTime(new Date(T0 + 5 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("Check the build", undefined);
+});
+
+test("a due schedule waits while busy and is sent after agent_settled", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("10m Next step");
+	r.setIdle(false);
+	setSystemTime(new Date(T0 + 11 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	expect(r.status()).toContain("Next step");
+	r.setIdle(true);
+	await r.emit("agent_settled", { aborted: false });
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+});
+
+// Persistence
+
+test("session_start rebuilds the pending schedule from the branch", async () => {
+	const r = runtime([schedule("a", at(11, 0), "Resume work")]);
+	await r.start();
+	expect(r.status()).toBe("⏰ 11:00 · in 1h · Resume work");
+	setSystemTime(new Date(at(11, 0)));
+	tick();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("Resume work", { expandPromptTemplates: true });
+	expect(r.ui.confirm).not.toHaveBeenCalled();
+});
+
+test("a schedule later cancelled, fired or dropped is not rebuilt", async () => {
+	for (const kind of ["cancel", "fire", "drop"]) {
+		const r = runtime([schedule("a", at(11, 0), "Old"), { type: "custom", customType: "later", data: { kind, id: "a" } }]);
+		await r.start();
+		expect(r.status()).toBeUndefined();
+		setSystemTime(new Date(at(12, 0)));
+		tick();
+		expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+		setSystemTime(new Date(T0));
+	}
+});
+
+test("session_tree rebuilds from the new branch", async () => {
+	const branch: Entry[] = [];
+	const r = runtime(branch);
+	await r.start();
+	await r.later("1h On this branch");
+	branch.splice(0);
+	await r.emit("session_tree", {});
+	expect(r.status()).toBeUndefined();
+});
+
+test("an overdue schedule on start asks; yes sends it", async () => {
+	const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+	let answer!: (value: boolean) => void;
+	r.ui.confirm.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+	await r.start(); // Does not wait for the dialog.
+	expect(r.ui.confirm).toHaveBeenCalledWith(expect.any(String), expect.stringMatching(/1h ago.*Late prompt/s));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	answer(true);
+	await flush();
+	expect(r.pi.sendUserMessage).toHaveBeenCalledTimes(1);
+	expect(r.pi.sendUserMessage).toHaveBeenCalledWith("Late prompt", { expandPromptTemplates: true });
+});
+
+test("an overdue schedule on start asks; no or dismissed drops it", async () => {
+	for (const answer of [false, undefined]) {
+		const r = runtime([schedule("a", at(9, 0), "Late prompt")]);
+		r.ui.confirm.mockResolvedValueOnce(answer);
+		await r.start();
+		await flush();
+		expect(r.entries().at(-1)).toEqual({ kind: "drop", id: "a" });
+		expect(r.status()).toBeUndefined();
+		tick();
+		expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+	}
+});
+
+test("without UI nothing starts, sends or shows", async () => {
+	const r = runtime([schedule("a", at(9, 0), "Late")], { hasUI: false });
+	await r.start();
+	expect(ticks).toHaveLength(0);
+	expect(r.ui.confirm).not.toHaveBeenCalled();
+	expect(r.ui.setStatus).not.toHaveBeenCalled();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
+
+// Tool
+
+test("the tool schedules and reports the absolute due time", async () => {
+	const r = runtime();
+	await r.start();
+	const result = await r.tool({ prompt: "Check deploy", at: "14:30" });
+	expect(result.content[0].text).toContain("14:30");
+	expect(r.entries()).toMatchObject([{ kind: "schedule", author: "agent", due: at(14, 30), chain: 1 }]);
+	await r.tool({ prompt: "Replaced", delay: "20m" });
+	expect(r.status()).toContain("Replaced");
+});
+
+test("the tool refuses over a user schedule", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("1h Mine");
+	await expect(r.tool({ prompt: "Theirs", delay: "20m" })).rejects.toThrow(/user/);
+	expect(r.status()).toContain("Mine");
+});
+
+test("the tool refuses bad timing arguments", async () => {
+	const r = runtime();
+	await r.start();
+	await expect(r.tool({ prompt: "x", delay: "30s" })).rejects.toThrow(/delay/);
+	await expect(r.tool({ prompt: "x" })).rejects.toThrow(/exactly one/);
+	await expect(r.tool({ prompt: "x", delay: "5m", at: "14:00" })).rejects.toThrow(/exactly one/);
+	await expect(r.tool({ prompt: "x", at: "25:00" })).rejects.toThrow(/at/);
+	await expect(r.tool({ prompt: "x", delay: "14:00" })).rejects.toThrow(/delay/);
+	await expect(r.tool({ prompt: "x", at: "10:00" })).resolves.toBeDefined(); // tomorrow
+});
+
+test("the tool refuses a delay under one minute", async () => {
+	setSystemTime(new Date(at(10, 0) + 30_000));
+	const r = runtime();
+	await r.start();
+	await expect(r.tool({ prompt: "x", at: "10:01" })).rejects.toThrow(/minute/);
+	expect(r.entries()).toEqual([]);
+});
+
+test("the agent chain is capped, resets on user input and survives a rebuild", async () => {
+	const branch: Entry[] = [];
+	const r = runtime(branch);
+	await r.start();
+	for (let i = 0; i < 5; i++) await r.tool({ prompt: `step ${i}`, delay: "5m" });
+	await expect(r.tool({ prompt: "step 5", delay: "5m" })).rejects.toThrow(/in a row/);
+
+	// Rebuilt after /reload, the chain is still at the limit.
+	await r.emit("session_shutdown");
+	const reloaded = runtime(branch);
+	await reloaded.start();
+	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).rejects.toThrow(/in a row/);
+
+	// Extension input does not reset it; user input does, recorded once.
+	await reloaded.emit("input", { text: "fired", source: "extension" });
+	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).rejects.toThrow(/in a row/);
+	await reloaded.emit("input", { text: "go on", source: "interactive" });
+	await reloaded.emit("input", { text: "and more", source: "rpc" });
+	expect(reloaded.entries().filter((e) => e.kind === "chain")).toEqual([{ kind: "chain", chain: 0 }]);
+	await expect(reloaded.tool({ prompt: "step 5", delay: "5m" })).resolves.toBeDefined();
+
+	const again = runtime(branch);
+	await again.start();
+	expect(again.entries().at(-1)).toMatchObject({ kind: "schedule", chain: 1 });
+});
+
+test("scheduling with /later resets the agent chain", async () => {
+	const r = runtime();
+	await r.start();
+	for (let i = 0; i < 5; i++) await r.tool({ prompt: `step ${i}`, delay: "5m" });
+	await r.later("1h Mine");
+	await r.later("cancel");
+	await expect(r.tool({ prompt: "fresh", delay: "5m" })).resolves.toBeDefined();
+});
+
+// Shutdown
+
+test("session_shutdown clears the timer and the status", async () => {
+	const r = runtime();
+	await r.start();
+	await r.later("10m Later");
+	expect(r.status()).toContain("Later");
+	await r.emit("session_shutdown", { reason: "quit" });
+	expect(r.status()).toBeUndefined();
+	expect(globalThis.clearInterval).toHaveBeenCalledWith(1);
+	setSystemTime(new Date(T0 + 20 * MIN));
+	tick();
+	expect(r.pi.sendUserMessage).not.toHaveBeenCalled();
+});
