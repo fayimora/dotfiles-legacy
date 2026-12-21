@@ -14,6 +14,8 @@ ZSH_CUSTOM=$DOTFILES/zsh/custom/
 
 plugins=(1password direnv docker-compose docker dotenv git git-extras vi-mode zoxide starship)
 
+fpath=("$HOME/.oh-my-zsh/custom/completions" $fpath)
+
 source $ZSH/oh-my-zsh.sh
 
 # User configuration
@@ -53,16 +55,6 @@ source <(fzf --zsh)
 # alias cd to zoxide
 eval "$(zoxide init --cmd cd zsh)"
 
-# eval "$(starship init zsh)"
-# Check that the function `starship_zle-keymap-select()` is defined.
-# xref: https://github.com/starship/starship/issues/3418
-# xref: https://github.com/starship/starship/issues/3418#issuecomment-1711630970
-type starship_zle-keymap-select >/dev/null || \
-  {
-    echo "Load starship"
-    eval "$(/usr/local/bin/starship init zsh)"
-  }
-
 export PATH="$PATH:/home/fayi/.local/share/coursier/bin"
 . "$HOME/.cargo/env"
 
@@ -80,8 +72,18 @@ esac
 
 eval "$(direnv hook zsh)"
 
-eval "$(mise activate zsh)"
-
 eval "$(/usr/bin/try init ~/Code/tries)"
 
 if [ -e /home/fayi/.nix-profile/etc/profile.d/nix.sh ]; then . /home/fayi/.nix-profile/etc/profile.d/nix.sh; fi # added by Nix installer
+
+# Vite+ bin (https://viteplus.dev)
+. "$HOME/.vite-plus/env"
+
+
+# Added by splice-wallet-kernel DPM installer
+export PATH="/home/fayi/.dpm/bin:$PATH"
+
+. "$HOME/.local/bin/env"
+
+# Hermes Agent command
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac

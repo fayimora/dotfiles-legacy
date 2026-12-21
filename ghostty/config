@@ -1,6 +1,6 @@
 # Dynamic theme colors managed by Omarchy
 config-file = ?"~/.local/state/omarchy/current/theme/ghostty.conf"
-font-family = "JetBrainsMono Nerd Font"
+font-family = "Maple Mono NF"
 font-size = 11
 macos-option-as-alt = left
 
@@ -13,14 +13,19 @@ keybind = alt+right=unbind
 keybind = f11=toggle_fullscreen
 keybind = shift+insert=paste_from_clipboard
 keybind = control+insert=copy_to_clipboard
+# Forward pi-powerline-footer's fixed-editor message navigation as CSI-u.
+# This bypasses GTK Unicode entry on Ctrl+Shift+U and overrides Ghostty's
+# Ctrl+Shift+I inspector shortcut so both chords reach pi through Herdr.
+keybind = ctrl+shift+u=csi:117;6u
+keybind = ctrl+shift+i=csi:105;6u
 # Send Shift+Enter as CSI-u so TUIs can distinguish it from Enter.
 keybind = shift+enter=csi:13;2u
 # Legacy encoding sends Alt+Shift+Enter the same as Alt+Enter; send CSI-u so tmux can match M-S-Enter.
 keybind = alt+shift+enter=csi:13;4u
-keybind = super+control+shift+alt+arrow_down=resize_split:down,100
-keybind = super+control+shift+alt+arrow_up=resize_split:up,100
-keybind = super+control+shift+alt+arrow_left=resize_split:left,100
-keybind = super+control+shift+alt+arrow_right=resize_split:right,100
+# keybind = super+control+shift+alt+arrow_down=resize_split:down,100
+# keybind = super+control+shift+alt+arrow_up=resize_split:up,100
+# keybind = super+control+shift+alt+arrow_left=resize_split:left,100
+# keybind = super+control+shift+alt+arrow_right=resize_split:right,100
 # keybind = shift+enter=text:\n
 # keybind = shift+enter=text:\x1b\r
 

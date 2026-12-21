@@ -1,4 +1,6 @@
-# ntfy client config file
+# Authoritative ntfy client config for fayi's user service.
+# Active path: ~/.config/ntfy/client.yml (symlinked to this file).
+# /etc/ntfy/client.yml is the unused package default for the disabled system service.
 
 # Base URL used to expand short topic names in the "ntfy publish" and "ntfy subscribe" commands.
 # If you self-host a ntfy server, you'll likely want to change this.
@@ -56,4 +58,8 @@ default-host: https://ntfy.fayi.network
 #
 subscribe:
   - topic: default
+    command: 'u=normal; case "$NTFY_PRIORITY" in 1|2) u=low;; 4|5) u=critical;; esac; notify-send -a "ntfy" -c "im.received" -u "$u" "ntfy/${NTFY_TOPIC}${NTFY_TITLE:+: $NTFY_TITLE}" "$NTFY_MESSAGE"'
+  - topic: hermes
+    command: 'u=normal; case "$NTFY_PRIORITY" in 1|2) u=low;; 4|5) u=critical;; esac; notify-send -a "ntfy" -c "im.received" -u "$u" "ntfy/${NTFY_TOPIC}${NTFY_TITLE:+: $NTFY_TITLE}" "$NTFY_MESSAGE"'
+  - topic: alerts
     command: 'u=normal; case "$NTFY_PRIORITY" in 1|2) u=low;; 4|5) u=critical;; esac; notify-send -a "ntfy" -c "im.received" -u "$u" "ntfy/${NTFY_TOPIC}${NTFY_TITLE:+: $NTFY_TITLE}" "$NTFY_MESSAGE"'

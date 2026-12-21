@@ -1,0 +1,12 @@
+[Unit]
+Description=HTTP server for ~/.agent/diagrams
+After=network.target
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p %h/.agent/diagrams
+ExecStart=/usr/bin/python3 -m http.server 8765 --directory %h/.agent/diagrams
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

@@ -143,6 +143,9 @@ command = [
   { key = "ctrl+j", type = "plugin_action", command = "herdr-nvim-nav.down", description = "navigate down (nvim/herdr)" },
   { key = "ctrl+k", type = "plugin_action", command = "herdr-nvim-nav.up", description = "navigate up (nvim/herdr)" },
   { key = "ctrl+l", type = "plugin_action", command = "herdr-nvim-nav.right", description = "navigate right (nvim/herdr)" },
+  { key = "prefix+a", type = "plugin_action", command = "annotate.capture", description = "annotate text" },
+  { key = "prefix+shift+a", type = "plugin_action", command = "annotate.copy-context", description = "copy annotations as context" },
+  { key = "prefix+m", type = "plugin_action", command = "annotate.manage", description = "manage annotations" },
 ]
 
 # Custom commands use the same binding syntax.
@@ -175,6 +178,7 @@ command = [
 # directory = "~/.herdr/worktrees"
 
 [ui]
+
 # Sidebar width (auto-scaled based on workspace names, this sets the default)
 # sidebar_width = 26
 
@@ -306,6 +310,7 @@ agent_panel_sort = "spaces"
 # rows = [["state_icon", "workspace"], ["branch", "git_status"]]
 
 # Background notification popup delivery
+status_indicators = "symbols"
 [ui.toast]
 # off = disable pop-up notifications
 # herdr = show in-app toasts
@@ -388,3 +393,4 @@ kitty_graphics = true
 # Maximum scrollback buffer size in bytes retained per pane terminal.
 # Matches Ghostty's default scrollback-limit behavior.
 # scrollback_limit_bytes = 10000000
+

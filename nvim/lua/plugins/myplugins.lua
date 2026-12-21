@@ -126,8 +126,8 @@ local plugins = {
       metals_config.settings = {
         defaultBspToBuildTool = true,
         excludedPackages = {},
-        serverProperties = { "-Xmx3g" },
-        serverVersion = "latest.snapshot",
+        serverProperties = { "-Xmx4g" },
+        serverVersion = "2.0.0-RC1",
         showImplicitArguments = true,
         showInferredType = true,
         inlayHints = true,
@@ -256,6 +256,13 @@ local plugins = {
         },
       },
       lazygit = {
+        config = {
+          os = {
+            -- The nvim-remote preset uses --remote-tab; use --remote to
+            -- replace the current window's buffer instead.
+            edit = [[ [ -z "$NVIM" ] && (nvim -- {{filename}}) || (nvim --server "$NVIM" --remote-send "q" && nvim --server "$NVIM" --remote {{filename}}) ]],
+          },
+        },
         win = {
           height = 0.95,
           width = 0.95,
@@ -600,6 +607,7 @@ local plugins = {
       },
     },
   },
+
 }
 
 return plugins

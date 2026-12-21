@@ -71,9 +71,21 @@ end, { desc = "Toggle vertical terminal" })
 -- Picker mappings (snacks.nvim)
 -- grep tips: `pattern -- --iglob=*.lua` passes extra rg args,
 -- <c-g> toggles live-grep <-> fuzzy-refine of current results
+-- inside nvim-tree: grep only the folder under the cursor (or the file's parent)
 map("n", "<leader>fg", function()
+  if vim.bo.filetype == "NvimTree" then
+    local node = require("nvim-tree.api").tree.get_node_under_cursor()
+    if node and node.absolute_path then
+      local dir = node.type == "directory" and node.absolute_path or vim.fn.fnamemodify(node.absolute_path, ":h")
+      return Snacks.picker.grep { dirs = { dir }, title = "Grep in " .. vim.fn.fnamemodify(dir, ":~:.") }
+    end
+  end
   Snacks.picker.grep()
-end, { desc = "grep in files" })
+end, { desc = "grep in files (folder under cursor in nvim-tree)" })
+map("n", "<leader>fG", function()
+  local dir = vim.fn.expand "%:p:h"
+  Snacks.picker.grep { dirs = { dir }, title = "Grep in " .. vim.fn.fnamemodify(dir, ":~:.") }
+end, { desc = "grep in current file's folder" })
 map({ "n", "x" }, "<leader>fw", function()
   Snacks.picker.grep_word()
 end, { desc = "find word under cursor" })
