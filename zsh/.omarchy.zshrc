@@ -77,7 +77,7 @@ eval "$(/usr/bin/try init ~/Code/tries)"
 if [ -e /home/fayi/.nix-profile/etc/profile.d/nix.sh ]; then . /home/fayi/.nix-profile/etc/profile.d/nix.sh; fi # added by Nix installer
 
 # Vite+ bin (https://viteplus.dev)
-. "$HOME/.vite-plus/env"
+[ -f "$HOME/.vite-plus/env" ] && . "$HOME/.vite-plus/env"
 
 
 # Added by splice-wallet-kernel DPM installer
